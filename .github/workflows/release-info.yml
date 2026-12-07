@@ -1,0 +1,60 @@
+name: Release files and info
+
+# When you publish a release here (the ScoTechSMS-Setup-<version>.exe you built), this workflow:
+#   1. adds a copy named ScoTechSMS-Setup.exe, which the website button links to
+#      (releases/latest/download/ScoTechSMS-Setup.exe always means "the newest installer", and downloads at once);
+#   2. writes releases.json (version, date, size, SHA-256) on the website, which the page shows instead of asking the GitHub API.
+# It can also be run by hand (Actions > Release files and info > Run workflow) for an existing tag, e.g. v0.9.5.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v0.9.5"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency: release-info
+
+jobs:
+  info:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Copy the installer under a fixed name
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::'$TAG' is not a version tag like v0.9.5"; exit 1; fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'ScoTechSMS-Setup-*.exe' --dir dl
+          test "$(ls dl/ScoTechSMS-Setup-*.exe | wc -l)" = 1 || { echo "::error::Expected exactly one ScoTechSMS-Setup-<version>.exe on $TAG"; ls dl; exit 1; }
+          cp dl/ScoTechSMS-Setup-*.exe dl/ScoTechSMS-Setup.exe
+          gh release upload "$TAG" dl/ScoTechSMS-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Update releases.json
+        # The installer is already in place, so a problem here must not turn the release red.
+        continue-on-error: true
+        run: |
+          VER="${TAG#v}"
+          FILE="$(basename dl/ScoTechSMS-Setup-*.exe)"
+          SIZE="$(stat -c %s "dl/$FILE")"
+          SHA="$(sha256sum "dl/$FILE" | cut -d' ' -f1)"
+          DATE="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json publishedAt --jq .publishedAt)"
+          # Only the newest release goes in the file: re-running an old tag must not overwrite it.
+          LATEST="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          if [ "$LATEST" != "$TAG" ]; then echo "$TAG is not the latest release ($LATEST): leaving releases.json alone."; exit 0; fi
+          printf '{\n  "version": "%s",\n  "date": "%s",\n  "file": "%s",\n  "size": %s,\n  "sha256": "%s"\n}\n' "$VER" "$DATE" "$FILE" "$SIZE" "$SHA" > releases.json
+          git add releases.json
+          if git diff --cached --quiet; then echo "releases.json is already up to date."; exit 0; fi
+          git config user.name "scotech-release-bot"
+          git config user.email "info@scotech.co.ke"
+          git commit -m "releases.json: $VER"
+          git push origin HEAD:main
